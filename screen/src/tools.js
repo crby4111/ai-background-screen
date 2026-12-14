@@ -3,6 +3,7 @@ import * as vd from './vd.js';
 import * as stream from './stream.js';
 import * as timeline from './timeline.js';
 import { adbTarget } from './target.js';
+import { getBallSizeDp } from './overlay-ui.js';
 import { diag } from './diaglog.mjs';
 import { wantsOverlay, setMode } from './screens-mode.js';
 
@@ -2091,12 +2092,13 @@ export async function verifyOverlayVisible(port) {
       posStr = '(' + x0 + ',' + y0 + ') ' + w0 + 'x' + h0;
     }
 
-    // ② 最小化判定：宽度接近 36dp
+    // ② 最小化判定：宽度接近当前悬浮球直径（默认 48dp，随 ui-config 动态同步）
     const dpiR = await run('adb', ['-s', target, 'shell', 'wm density'], { timeout: 6000 })
       .catch(() => ({ stdout: 'Physical density: 480' }));
     const dm = String(dpiR.stdout || '').match(/(\d+)/);
     const density = dm ? Number(dm[1]) / 160 : 3.0;
-    const collapsedW = Math.round(36 * density);
+    const ballDp = getBallSizeDp();
+    const collapsedW = Math.round(ballDp * density);
     if (w0 > 0 && w0 <= collapsedW + Math.round(8 * density)) {
       return {
         ok: true, state: 'collapsed',

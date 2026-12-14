@@ -23,6 +23,7 @@ import {
   waitForSpec,
 } from './tool-spec.js';
 import * as T from './tools.js';
+import { overlayUiSpec, overlayUiTool, registerOverlayUiPanel } from './overlay-ui.js';
 
 export const name = 'ai-background-screen';
 export const inject = ['tools'];
@@ -71,6 +72,7 @@ export async function apply(ctx) {
   // 实测不关的话 framesrv 持续 10.3% CPU —— 悬浮窗连着 MJPEG，
   // framesrv 就以为「有人在看」，一直编码。
   try { T.startIdleWatchdog(); } catch { /* ignore */ }
+  try { registerOverlayUiPanel(ctx); } catch { /* ignore */ }
 
     /* **边缘光效的收尾 —— 插件形态下也要有。**
      *
@@ -210,6 +212,8 @@ export async function apply(ctx) {
               [chooseMethodSpec, (a) => T.chooseMethod(a)],
               // 条件等待（2026-11-19）：替代固定 sleep，每步省 1-2 秒
               [waitForSpec, (a) => T.waitFor(a)],
+              // 悬浮窗热配置工具（DSH Go 灵动岛风格）
+              [overlayUiSpec, (a) => overlayUiTool(a)],
           ];
           /**
            * 规范化 output：宿主要求 `{ schema, render }`。

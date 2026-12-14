@@ -7,7 +7,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$SCRIPT_DIR"
 SDK="$ROOT_DIR/tools/sdk"
-BT=/usr/lib/android-sdk/build-tools/debian
+BT="${ANDROID_BT_DIR:-/usr/lib/android-sdk/build-tools/debian}"
+[ -x "$BT/aapt" ] || BT="$(dirname "$(command -v aapt)")"
 ADB="adb -s ${DSH_ADB_TARGET:-127.0.0.1:5555}"
 
 [ -f "$SDK/android-30.jar" ] || { echo "缺 android-30.jar"; exit 1; }
@@ -43,9 +44,9 @@ rm -f app-*.apk
 $BT/aapt package -f -M ../AndroidManifest.xml -I "$SDK/android-30.jar" -F app-u.apk
 $BT/aapt add -f app-u.apk classes.dex >/dev/null
 $BT/zipalign -f 4 app-u.apk app-a.apk
-$BT/apksigner sign --ks dsh-release.jks --ks-key-alias dsh \
+$BT/apksigner sign --ks "$PWD/dsh-release.jks" --ks-key-alias dsh \
   --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" \
-  --out app-s.apk app-a.apk
+  --out "$PWD/app-s.apk" "$PWD/app-a.apk"
 echo "✅ APK $(stat -c%s app-s.apk) 字节"
 
 cp app-s.apk ../../screen/assets/overlay/ai-overlay.apk
