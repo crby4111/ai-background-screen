@@ -175,7 +175,7 @@ export function overlayUiSpec() {
       edgeEnabled: { type: 'boolean', description: '是否开启边缘状态光环' },
     },
     output: {
-      schema: { type: 'object', properties: { text: { type: 'string' } } },
+      schema: { type: 'object', additionalProperties: false, properties: { text: { type: 'string' } } },
       render: (r) => (r && r.text) || '',
     },
   };
