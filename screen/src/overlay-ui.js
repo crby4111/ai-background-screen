@@ -224,13 +224,9 @@ export function registerOverlayUiPanel(ctx) {
               {
                 type: 'actions',
                 items: [
-                  { label: en ? 'Switch Ball Mode' : '切换球形态', action: 'cycleBallMode', icon: 'sparkles' },
-                  { label: en ? 'Ball Size' : '切换球大小', action: 'cycleBallSize', icon: 'maximize' },
+                  { label: en ? 'Switch Ball Mode' : '切换球形态', action: 'cycleBallMode', icon: 'sparkle' },
                   { label: en ? 'Switch Icon' : '切换图标', action: 'cycleBallIcon', icon: 'image' },
                   { label: en ? 'Accent Theme' : '切换主题色', action: 'cycleAccent', icon: 'palette' },
-                  { label: en ? 'Toggle Idle Fade' : '切换闲置淡化', action: 'toggleIdleFade', icon: 'eye' },
-                  { label: en ? 'Toggle Bar Fade' : '切换顶栏淡化', action: 'toggleBarFade', icon: 'sliders' },
-                  { label: en ? 'Motion Style' : '切换动效', action: 'cycleMotion', icon: 'activity' },
                   { label: en ? 'Reset Default' : '恢复默认', action: 'reset', icon: 'refresh' },
                 ],
               },

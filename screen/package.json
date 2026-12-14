@@ -74,5 +74,28 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/JMINN0/ai-background-screen.git"
+  },
+  "dshGo": {
+    "v": 1,
+    "title": {
+      "zh": "后台屏悬浮窗",
+      "en": "Background Overlay"
+    },
+    "contributes": {
+      "panels": [
+        {
+          "id": "overlay-ui",
+          "title": {
+            "zh": "悬浮窗外观",
+            "en": "Overlay Look"
+          },
+          "icon": "palette",
+          "placement": [
+            "session.tab",
+            "features"
+          ]
+        }
+      ]
+    }
   }
 }
