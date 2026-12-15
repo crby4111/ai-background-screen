@@ -7,10 +7,12 @@
  *   2) 安卓热加载：/data/local/tmp/dshframe/ui-config.json（APK 按 mtime 秒级生效）
  */
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
+import { atomicWriteSync } from './atomic-write.js';
 import { adbTarget } from './target.js';
 
 const execFileAsync = promisify(execFile);
@@ -102,43 +104,44 @@ export function getBallSizeDp() {
   return getUiConfigSync().ballSizeDp;
 }
 
-async function pushToAndroid(cfg) {
+async function pushToAndroid(cfg, timeoutMs) {
   const payload = JSON.stringify(cfg);
   const b64 = Buffer.from(payload, 'utf8').toString('base64');
   const target = adbTarget();
   const args = target ? ['-s', target, 'shell'] : ['shell'];
+  const stage = `${REMOTE_CONFIG_PATH}.${randomUUID()}.tmp`;
   const cmd = [
+    `trap 'rm -f ${stage}' EXIT`,
     'mkdir -p /data/local/tmp/dshframe',
-    'chmod 777 /data/local/tmp/dshframe 2>/dev/null || true',
-    `printf '%s' '${b64}' | base64 -d > ${REMOTE_CONFIG_PATH}.tmp`,
-    `chmod 644 ${REMOTE_CONFIG_PATH}.tmp 2>/dev/null || true`,
-    `mv -f ${REMOTE_CONFIG_PATH}.tmp ${REMOTE_CONFIG_PATH}`,
+    '(chmod 777 /data/local/tmp/dshframe 2>/dev/null || true)',
+    `printf '%s' '${b64}' | base64 -d > ${stage}`,
+    `chmod 644 ${stage}`,
+    `mv -f ${stage} ${REMOTE_CONFIG_PATH}`,
+    `cat ${REMOTE_CONFIG_PATH}`,
   ].join(' && ');
   try {
-    await execFileAsync('adb', [...args, cmd], { timeout: 6000 });
-    return { pushed: true };
+    const { stdout } = await execFileAsync('adb', [...args, cmd], { timeout: timeoutMs });
+    return stdout.trim() === payload
+      ? { pushed: true }
+      : { pushed: false, error: 'device readback mismatch' };
   } catch (e) {
-    return { pushed: false, error: String(e?.message || e).slice(0, 160) };
+    return { pushed: false, error: String(e?.code || (e?.killed ? 'device timeout' : 'adb error')) };
   }
 }
 
-export async function saveUiConfig(patch) {
+export async function saveUiConfig(patch, { timeoutMs = 6000 } = {}) {
   const next = sanitizeUiConfig({ ...getUiConfigSync(), ...(patch || {}) });
   try {
     mkdirSync(dirname(LOCAL_CONFIG_PATH), { recursive: true });
-    writeFileSync(LOCAL_CONFIG_PATH, JSON.stringify(next, null, 2) + '\n', 'utf8');
-  } catch { /* 本地落盘失败仍继续推到手机 */ }
-  const sync = await pushToAndroid(next);
-  return { config: next, ...sync };
+    atomicWriteSync(LOCAL_CONFIG_PATH, JSON.stringify(next, null, 2) + '\n');
+  } catch (e) {
+    return { config: getUiConfigSync(), saved: false, pushed: false, error: e.code || 'write failed' };
+  }
+  return { config: next, saved: true, ...await pushToAndroid(next, timeoutMs) };
 }
 
 export async function resetUiConfig() {
   return saveUiConfig({ ...DEFAULT_UI_CONFIG });
-}
-
-function cycle(list, cur) {
-  const i = list.indexOf(cur);
-  return list[(i < 0 ? 0 : i + 1) % list.length];
 }
 
 function formatConfigText(cfg, syncNote = '') {
@@ -185,117 +188,161 @@ export async function overlayUiTool(args = {}) {
   const act = String(args?.action || 'get').toLowerCase();
   if (act === 'reset') {
     const r = await resetUiConfig();
-    return { text: formatConfigText(r.config, r.pushed ? '✅ 已恢复 DSH Go 默认风格并热同步到手机' : `⚠️ 本地已保存，ADB 同步失败：${r.error}`) };
+    return { text: formatConfigText(r.config, syncMessage(r, false)) };
   }
   const hasPatch = Object.keys(args || {}).some((k) => k !== 'action' && args[k] !== undefined);
   if (act === 'set' || hasPatch) {
     const r = await saveUiConfig(args);
-    return { text: formatConfigText(r.config, r.pushed ? '✅ 已热同步到悬浮窗（约 1 秒内生效）' : `⚠️ 本地已保存，ADB 同步失败：${r.error}`) };
+    return { text: formatConfigText(r.config, syncMessage(r, false)) };
   }
   return { text: formatConfigText(getUiConfigSync()) };
 }
 
+// A panel invoke has a 3s budget in DSH Go. Leave room for the bridge.
+const PANEL_SYNC_TIMEOUT_MS = 2200;
+const draftPattern = /^(draft_\d+)$/;
+const bind = ($) => ({ $ });
+const tr = (en, zh, english) => en ? english : zh;
+const panelEnglish = (locale) => String(locale || '').startsWith('en');
+
+const EN_LABELS = {
+  ballMode: { icon: 'Icon', dot: 'Dot', preview: 'Live thumbnail', image: 'Custom image' },
+  ballIcon: { spark: 'Spark', bot: 'AI mask', screen: 'Screen', pulse: 'Pulse' },
+  accent: { mist: 'Mist', daiqing: 'Indigo', dusk: 'Dusk', turquoise: 'Turquoise', amber: 'Amber', graphite: 'Graphite' },
+  barStyle: { island: 'Island', glass: 'Glass', minimal: 'Minimal' },
+  motionStyle: { emphasized: 'Emphasized', snappy: 'Snappy', spring: 'Spring', off: 'Off' },
+};
+
+function syncMessage(result, en) {
+  if (!result.saved) return tr(en, '本地保存失败，未推送到手机。', 'Save failed; nothing was sent.');
+  if (!result.pushed) return tr(en, '本地已保存，未确认同步到手机。', 'Saved locally; phone sync unconfirmed.');
+  return tr(en, '已保存并同步设置到手机。', 'Settings saved and sent to phone.');
+}
+
+// Keep the schema, visible fields and submitted-value validation in one place.
+const choice = (field, values) => ({ type: 'select', values, field });
+const slider = (min, max, step = 1) => ({ type: 'slider', min, max, step });
+const fields = [
+  ['ballMode', '悬浮球形态', 'Ball shape', choice('ballMode', BALL_MODES)],
+  ['ballIcon', '球内图标（纯图标形态）', 'Icon (Icon shape)', choice('ballIcon', BALL_ICONS)],
+  ['accent', '主题配色', 'Accent', choice('accent', ACCENT_PRESETS)],
+  ['ballSizeDp', '悬浮球直径（dp）', 'Diameter (dp)', slider(36, 72)],
+  ['idleAlphaPercent', '闲置不透明度（%）', 'Idle opacity (%)', slider(25, 100)],
+  ['idleFadeSec', '悬浮球淡化等待（秒，0 为常亮）', 'Ball fade delay (s, 0 = never)', slider(0, 60)],
+  ['barStyle', '展开态顶栏', 'Expanded bar', choice('barStyle', BAR_STYLES)],
+  ['barAutoFadeSec', '顶栏淡化等待（秒，0 为常驻）', 'Bar fade delay (s, 0 = never)', slider(0, 60)],
+  ['motionStyle', '动效手感', 'Motion', choice('motionStyle', MOTION_STYLES)],
+  ['cornerRadiusDp', '展开态圆角（dp）', 'Window corner radius (dp)', slider(8, 24)],
+  ['edgeEnabled', '边缘状态光效', 'Edge glow', { type: 'toggle' }],
+  ['showScreenBadge', '显示屏号', 'Display number', { type: 'toggle' }],
+  ['customImagePath', '自定义图片的手机路径', 'Custom image path on phone', { type: 'textField', maxLength: 512 }],
+];
+
+const isHex = (value) => typeof value === 'string' && /^#(?:[0-9a-f]{6}|[0-9a-f]{8})$/i.test(value);
+const asDraft = ({ idleAlpha, ...cfg }) => ({ ...cfg, idleAlphaPercent: Math.round(idleAlpha * 100) });
+
+function renderFields(cfg, key, en) {
+  const draft = asDraft(cfg);
+  const controls = fields.map(([name, zh, english, spec]) => {
+    const { values, field, ...control } = spec;
+    if (values) {
+      const choices = field === 'accent' && isHex(cfg.accent) ? [...values, cfg.accent] : values;
+      control.options = choices.map((value) => ({ value, label: (en ? EN_LABELS : LABELS)[field][value] || value }));
+    }
+    return { ...control, label: tr(en, zh, english), bind: `data.${key}.${name}`, value: draft[name] };
+  });
+  return [
+    ...controls.slice(0, 5),
+    { type: 'collapsible', label: tr(en, '高级设置', 'Advanced'), children: controls.slice(5) },
+  ];
+}
+
+function panelData(cfg, key, statusZh, statusEn) {
+  return { key, [key]: asDraft(cfg), fieldsZh: renderFields(cfg, key, false),
+    fieldsEn: renderFields(cfg, key, true), statusZh, statusEn };
+}
+
+function parseSubmission(values) {
+  if (!values || typeof values !== 'object' || Object.keys(values).length !== fields.length) return null;
+  const key = Object.keys(values)[0]?.split('.')[1];
+  if (!draftPattern.test(key || '')) return null;
+  const patch = {};
+  for (const [name, , , spec] of fields) {
+    const value = values[`data.${key}.${name}`];
+    if (spec.values) {
+      if (!spec.values.includes(value) && !(name === 'accent' && isHex(value))) return null;
+    } else if (spec.type === 'slider') {
+      if (!Number.isInteger(value) || value < spec.min || value > spec.max) return null;
+    } else if (spec.type === 'toggle') {
+      if (typeof value !== 'boolean') return null;
+    } else if (typeof value !== 'string' || value.length > spec.maxLength) return null;
+    if (name === 'idleAlphaPercent') patch.idleAlpha = value / 100;
+    else patch[name] = value;
+  }
+  if (patch.ballMode === 'image' && !patch.customImagePath.trim().startsWith('/')) return null;
+  return { key, patch };
+}
+
+function overlayPanelView(_scope, caps) {
+  const en = panelEnglish(caps?.locale);
+  const title = tr(en, '悬浮窗外观', 'Overlay Appearance');
+  if (Array.isArray(caps?.components) && !['form', 'slider', 'select', 'collapsible'].every((c) => caps.components.includes(c))) {
+    return { v: 2, type: 'stack', title, children: [
+      { type: 'text', text: tr(en, '请更新 DSH Go 以编辑原生表单。', 'Update DSH Go to edit this form.') },
+    ] };
+  }
+  return { v: 2, type: 'stack', title, children: [
+    { type: 'text', text: bind(en ? 'data.statusEn' : 'data.statusZh') },
+    { type: 'form', label: tr(en, '悬浮球设置', 'Floating ball settings'),
+      submit: 'apply', submitLabel: tr(en, '应用', 'Apply'),
+      children: bind(en ? 'data.fieldsEn' : 'data.fieldsZh') },
+    { type: 'actions', items: [
+      { label: tr(en, '恢复默认', 'Restore defaults'), icon: 'refresh',
+        action: { id: 'restoreDraft', args: { key: bind('data.key') } } },
+    ] },
+  ] };
+}
+
 /** 注册 DSH Go 手机端原生配置面板（仅在宿主提供 dshGo 服务时挂载）。 */
-export function registerOverlayUiPanel(ctx) {
+export function registerOverlayUiPanel(ctx, { read = getUiConfigSync, save = saveUiConfig } = {}) {
   if (!ctx || typeof ctx.inject !== 'function') return;
+  let generation = 0;
+  const nextKey = () => `draft_${++generation}`;
+  const feedback = (data, event) => [{ type: 'patch', data },
+    { type: 'toast', text: panelEnglish(event?.locale) ? data.statusEn : data.statusZh }];
   try {
     ctx.inject(['dshGo'], (c) => {
       if (!c?.dshGo?.panel) return;
       c.dshGo.panel('overlay-ui', {
-        view: (_scope, caps) => {
-          const en = String(caps?.locale || '').startsWith('en');
-          return {
-            v: 2,
-            type: 'stack',
-            title: en ? 'Overlay Appearance' : '悬浮窗外观（DSH Go 风格）',
-            children: [
-              {
-                type: 'keyValue',
-                items: [
-                  [en ? 'Ball Mode' : '悬浮球形态', { $: 'data.ballMode' }],
-                  [en ? 'Ball Size' : '悬浮球直径', { $: 'data.ballSize' }],
-                  [en ? 'Icon' : '球内图标', { $: 'data.ballIcon' }],
-                  [en ? 'Accent' : '主题配色', { $: 'data.accent' }],
-                  [en ? 'Idle Fade' : '闲置半透明', { $: 'data.idleFade' }],
-                  [en ? 'Window Bar' : '展开态顶栏', { $: 'data.barFade' }],
-                  [en ? 'Motion' : '动效手感', { $: 'data.motion' }],
-                ],
-              },
-              {
-                type: 'actions',
-                items: [
-                  { label: en ? 'Switch Ball Mode' : '切换球形态', action: 'cycleBallMode', icon: 'sparkle' },
-                  { label: en ? 'Switch Icon' : '切换图标', action: 'cycleBallIcon', icon: 'image' },
-                  { label: en ? 'Accent Theme' : '切换主题色', action: 'cycleAccent', icon: 'palette' },
-                  { label: en ? 'Reset Default' : '恢复默认', action: 'reset', icon: 'refresh' },
-                ],
-              },
-            ],
-          };
-        },
+        view: overlayPanelView,
         data: (_scope, emit) => {
-          const push = () => {
-            const cfg = getUiConfigSync();
-            emit({
-              ballMode: LABELS.ballMode[cfg.ballMode] || cfg.ballMode,
-              ballSize: `${cfg.ballSizeDp}dp`,
-              ballIcon: LABELS.ballIcon[cfg.ballIcon] || cfg.ballIcon,
-              accent: LABELS.accent[cfg.accent] || cfg.accent,
-              idleFade: cfg.idleFadeSec > 0 ? `${cfg.idleFadeSec}s → ${Math.round(cfg.idleAlpha * 100)}%` : '常亮',
-              barFade: `${LABELS.barStyle[cfg.barStyle] || cfg.barStyle} · ${cfg.barAutoFadeSec > 0 ? `${cfg.barAutoFadeSec}s 淡化` : '常驻'}`,
-              motion: LABELS.motionStyle[cfg.motionStyle] || cfg.motionStyle,
-            });
-          };
-          push();
-          const timer = setInterval(push, 2000);
-          return () => clearInterval(timer);
+          emit(panelData(read(), nextKey(), '选好后点「应用」，再同步到手机。', 'Edit, then tap Apply to sync.'));
         },
         actions: {
-          cycleBallMode: async () => {
-            const cur = getUiConfigSync();
-            const next = cycle(['icon', 'dot', 'preview'], cur.ballMode);
-            await saveUiConfig({ ballMode: next });
-            return { toast: `球形态：${LABELS.ballMode[next]}`, refresh: true };
+          restoreDraft: (_scope, event) => {
+            // The host retains dirty fields when remote values change. Use new
+            // bindings to discard the old draft without writing any settings.
+            const data = panelData(DEFAULT_UI_CONFIG, nextKey(),
+              '已填入默认值，点「应用」才会生效。', 'Defaults loaded. Tap Apply to save.');
+            const oldKey = event?.value?.key;
+            if (typeof oldKey === 'string' && draftPattern.test(oldKey)) data[oldKey] = null;
+            return feedback(data, event);
           },
-          cycleBallSize: async () => {
-            const cur = getUiConfigSync();
-            const next = cycle(BALL_SIZES, cur.ballSizeDp);
-            await saveUiConfig({ ballSizeDp: next });
-            return { toast: `球直径：${next}dp`, refresh: true };
-          },
-          cycleBallIcon: async () => {
-            const cur = getUiConfigSync();
-            const next = cycle(BALL_ICONS, cur.ballIcon);
-            await saveUiConfig({ ballIcon: next, ballMode: 'icon' });
-            return { toast: `图标：${LABELS.ballIcon[next]}`, refresh: true };
-          },
-          cycleAccent: async () => {
-            const cur = getUiConfigSync();
-            const next = cycle(ACCENT_PRESETS, cur.accent);
-            await saveUiConfig({ accent: next });
-            return { toast: `主题色：${LABELS.accent[next]}`, refresh: true };
-          },
-          toggleIdleFade: async () => {
-            const cur = getUiConfigSync();
-            const nextSec = cur.idleFadeSec > 0 ? 0 : 4;
-            await saveUiConfig({ idleFadeSec: nextSec });
-            return { toast: nextSec > 0 ? '闲置 4 秒自动淡化' : '悬浮球常亮', refresh: true };
-          },
-          toggleBarFade: async () => {
-            const cur = getUiConfigSync();
-            const nextSec = cur.barAutoFadeSec > 0 ? 0 : 3;
-            await saveUiConfig({ barAutoFadeSec: nextSec });
-            return { toast: nextSec > 0 ? '顶栏 3 秒自动淡化' : '顶栏常驻显示', refresh: true };
-          },
-          cycleMotion: async () => {
-            const cur = getUiConfigSync();
-            const next = cycle(MOTION_STYLES, cur.motionStyle);
-            await saveUiConfig({ motionStyle: next });
-            return { toast: `动效：${LABELS.motionStyle[next]}`, refresh: true };
-          },
-          reset: async () => {
-            await resetUiConfig();
-            return { toast: '已恢复 DSH Go 默认风格', refresh: true };
+          apply: async (_scope, event) => {
+            const submission = parseSubmission(event?.value?.values);
+            if (!submission) return feedback({
+              statusZh: '未应用：请检查设置或自定义图片路径。',
+              statusEn: 'Not applied. Check values or image path.',
+            }, event);
+            const { key, patch } = submission;
+            const result = await save(patch, { timeoutMs: PANEL_SYNC_TIMEOUT_MS });
+            const zh = syncMessage(result, false), en = syncMessage(result, true);
+            // Keep the submitted values available for correction or a retry
+            // if persistence or the device handoff did not complete.
+            const data = result.saved && result.pushed
+              ? panelData(result.config, key, zh, en)
+              : { statusZh: zh, statusEn: en };
+            return feedback(data, event);
           },
         },
       });
