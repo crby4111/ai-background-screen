@@ -107,7 +107,7 @@ export function getBallSizeDp() {
 async function pushToAndroid(cfg, timeoutMs) {
   const payload = JSON.stringify(cfg);
   const b64 = Buffer.from(payload, 'utf8').toString('base64');
-  const target = adbTarget();
+  const target = await adbTarget();
   const args = target ? ['-s', target, 'shell'] : ['shell'];
   const stage = `${REMOTE_CONFIG_PATH}.${randomUUID()}.tmp`;
   const cmd = [

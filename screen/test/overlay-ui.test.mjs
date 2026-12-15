@@ -1,4 +1,9 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import { promisify } from 'node:util';
 import { test } from 'node:test';
 import { DEFAULT_UI_CONFIG, registerOverlayUiPanel } from '../src/overlay-ui.js';
 
@@ -85,3 +90,65 @@ test('invalid values do not write settings', async () => {
     assert.match(effects[1].text, /未应用/);
   }
 });
+
+const execFileAsync = promisify(execFile);
+
+for (const [kind, explicit, mismatch] of [
+  ['explicit serial overrides migrated port', true, false],
+  ['migrated port is used without an explicit serial', false, false],
+  ['mismatched device read-back reports local save only', false, true],
+]) {
+  test(`native Apply through real save: ${kind}`, { skip: process.platform === 'win32' }, async () => {
+    const home = await mkdtemp(join(tmpdir(), 'dsh-overlay-ui-'));
+    try {
+      const stateDir = join(home, 'plugin-adb');
+      const bin = join(home, 'bin');
+      const argsLog = join(home, 'adb-args.json');
+      const target = explicit ? 'test-device' : '127.0.0.1:7555';
+      await mkdir(stateDir);
+      await mkdir(bin);
+      await writeFile(join(stateDir, 'state.json'), JSON.stringify({ port: 7555 }));
+      await writeFile(join(bin, 'adb'), `#!${process.execPath}
+const { writeFileSync } = require('node:fs');
+const args = process.argv.slice(2);
+writeFileSync(process.env.FAKE_ADB_LOG, JSON.stringify(args), { flag: 'wx' });
+if (args.length !== 4 || args[0] !== '-s' || args[1] !== process.env.FAKE_ADB_TARGET || args[2] !== 'shell') {
+  process.exit(1);
+}
+const payload = args[3].match(/printf '%s' '([A-Za-z0-9+/=]+)'/);
+if (!payload || !args[3].endsWith('cat /data/local/tmp/dshframe/ui-config.json')) process.exit(2);
+console.log(process.env.FAKE_ADB_MISMATCH === '1' ? '{}' : Buffer.from(payload[1], 'base64').toString('utf8'));
+`, { mode: 0o755 });
+
+      const entry = new URL('../src/overlay-ui.js', import.meta.url).href;
+      const { stdout } = await execFileAsync(process.execPath, ['--input-type=module', '-e', `
+import { registerOverlayUiPanel } from ${JSON.stringify(entry)};
+let panel, initial;
+registerOverlayUiPanel({ inject: (_deps, ready) => ready({
+  dshGo: { panel: (_id, spec) => { panel = spec; } },
+}) });
+panel.data({}, (data) => { initial = data; });
+const values = Object.fromEntries(Object.entries({ ...initial[initial.key], ballSizeDp: 57 })
+  .map(([name, value]) => ['data.' + initial.key + '.' + name, value]));
+const effects = await panel.actions.apply({}, { locale: 'zh', value: { values } });
+console.log(effects[1].text);
+`], {
+        env: {
+          ...process.env, PATH: [bin, process.env.PATH].join(delimiter),
+          DSH_HOME: home, DSH_ADB_STATE_DIR: stateDir, ADB_TARGET: explicit ? target : '',
+          FAKE_ADB_LOG: argsLog, FAKE_ADB_TARGET: target, FAKE_ADB_MISMATCH: mismatch ? '1' : '0',
+        },
+        timeout: 5000,
+      });
+      const local = JSON.parse(await readFile(join(home, 'plugin-screen', 'overlay-ui.json'), 'utf8'));
+      assert.deepEqual(local, { ...DEFAULT_UI_CONFIG, ballSizeDp: 57 });
+      const args = JSON.parse(await readFile(argsLog, 'utf8'));
+      assert.deepEqual(args.slice(0, 3), ['-s', target, 'shell']);
+      const [, payload] = args[3].match(/printf '%s' '([A-Za-z0-9+/=]+)'/);
+      assert.deepEqual(JSON.parse(Buffer.from(payload, 'base64').toString('utf8')), local);
+      assert.match(stdout, mismatch ? /本地已保存，未确认同步/ : /已保存并同步/);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+}
